@@ -12,12 +12,15 @@ the DHCP subnet mask.
 
 The script:
 - Fetches all Meraki organizations available to the API key.
-- Fetches MX devices from each organization.
+- Fetches MX devices and networks from each organization.
 - Fetches configured WAN1 and WAN2 uplink settings.
 - Fetches current uplink status, IP, public IP, gateway, and DNS data.
 - Fetches warm-spare VIP information.
 - Looks up each MX in NetBox by serial number and manufacturer.
-- Logs the exact parameters used for NetBox lookups.
+- Uses the NetBox site name in WAN and VIP descriptions.
+- Uses the Meraki network name as a fallback when the NetBox site is missing.
+- Logs the affected device, serial number, network ID, and Meraki network
+  when a NetBox site assignment is missing.
 - Creates WAN1 and WAN2 interfaces when missing.
 - Creates virtual WAN1 VIP and WAN2 VIP interfaces when required.
 - Removes outdated IPv4 addresses from managed WAN interfaces.
@@ -210,6 +213,86 @@ class UpdateMerakiWanIPData(Script):
 
         return status_map
 
+    def build_network_map(self, meraki_networks):
+        network_map = {}
+
+        for network in meraki_networks:
+            network_id = network.get("id")
+
+            if not network_id:
+                continue
+
+            network_map[str(network_id)] = {
+                "name": network.get("name") or "Unnamed Meraki network",
+                "organization_id": network.get("organizationId"),
+                "product_types": network.get("productTypes") or [],
+                "time_zone": network.get("timeZone"),
+                "url": network.get("url"),
+            }
+
+        return network_map
+
+    def get_site_description(
+        self,
+        device,
+        serial,
+        meraki_name,
+        network_id,
+        network_map,
+    ):
+        if device.site:
+            site_name = str(device.site.name).strip()
+
+            self.log_info(
+                f"Using NetBox site '{site_name}' for device "
+                f"'{device.name}' (serial '{serial}')."
+            )
+
+            return site_name, False
+
+        network_details = network_map.get(
+            str(network_id),
+            {},
+        ) if network_id else {}
+
+        meraki_network_name = network_details.get("name")
+
+        if meraki_network_name:
+            self.log_warning(
+                "NetBox site assignment missing: "
+                f"device='{device.name}', "
+                f"serial='{serial}', "
+                f"Meraki device='{meraki_name}', "
+                f"networkId='{network_id}', "
+                f"Meraki site/network='{meraki_network_name}'. "
+                "The Meraki site/network name will be used as the "
+                "IP description fallback."
+            )
+
+            return meraki_network_name, True
+
+        if network_id:
+            self.log_warning(
+                "NetBox site assignment missing and Meraki network "
+                "could not be resolved: "
+                f"device='{device.name}', "
+                f"serial='{serial}', "
+                f"Meraki device='{meraki_name}', "
+                f"networkId='{network_id}'. "
+                "The network ID was not found in the Meraki "
+                "organization network list."
+            )
+        else:
+            self.log_warning(
+                "NetBox site assignment missing and the Meraki device "
+                "has no network ID: "
+                f"device='{device.name}', "
+                f"serial='{serial}', "
+                f"Meraki device='{meraki_name}'."
+            )
+
+        return "Unknown Site", True
+
     def get_device(self, serial, manufacturer):
         self.log_info(
             "NetBox device lookup: "
@@ -366,7 +449,7 @@ class UpdateMerakiWanIPData(Script):
             assigned_object_type__model="interface",
             assigned_object_id=interface.pk,
         )
-        
+
         existing_ips = [
             ip for ip in existing_ips
             if ip.address and ip.address.version == 4
@@ -438,7 +521,7 @@ class UpdateMerakiWanIPData(Script):
         )
 
         existing_ip = IPAddress.objects.filter(
-             address=cidr
+            address=cidr
         ).first()
 
         if existing_ip and existing_ip.assigned_object:
@@ -474,7 +557,10 @@ class UpdateMerakiWanIPData(Script):
                 )
 
             if existing_ip.description != description:
-                changes.append("description")
+                changes.append(
+                    f"description from '{existing_ip.description}' "
+                    f"to '{description}'"
+                )
 
             if not changes:
                 self.log_info(
@@ -520,7 +606,8 @@ class UpdateMerakiWanIPData(Script):
         if not commit:
             self.log_info(
                 f"Dry run: would create IP address '{cidr}' and "
-                f"assign it to '{device.name}/{interface_name}'."
+                f"assign it to '{device.name}/{interface_name}' "
+                f"with description '{description}'."
             )
             return None
 
@@ -544,7 +631,8 @@ class UpdateMerakiWanIPData(Script):
 
             self.log_success(
                 f"Created IP address '{cidr}' and assigned it to "
-                f"'{device.name}/{interface_name}'."
+                f"'{device.name}/{interface_name}' with description "
+                f"'{description}'."
             )
 
             return ip_address
@@ -648,6 +736,7 @@ class UpdateMerakiWanIPData(Script):
                 f"network '{network_id}': {error}"
             )
             return {}
+
         except Exception as error:
             self.log_failure(
                 f"Failed to fetch warm-spare configuration for "
@@ -717,6 +806,7 @@ class UpdateMerakiWanIPData(Script):
     def process_uplink(
         self,
         device,
+        site_name,
         uplink_name,
         uplink_settings,
         uplink_status,
@@ -744,7 +834,8 @@ class UpdateMerakiWanIPData(Script):
         uplink_state = uplink_status.get("status")
 
         description = (
-            f"Meraki {interface_name} {assignment_mode} uplink"
+            f"{site_name} - Meraki {interface_name} "
+            f"{assignment_mode} uplink"
         )
 
         if public_ip:
@@ -791,14 +882,16 @@ class UpdateMerakiWanIPData(Script):
                 )
             else:
                 vip_interface_name = f"{interface_name} VIP"
+                vip_description = (
+                    f"{site_name} - Meraki {interface_name} "
+                    "warm-spare VIP"
+                )
 
                 vip_interface = self.get_or_create_interface(
                     device=device,
                     name=vip_interface_name,
                     interface_type="virtual",
-                    description=(
-                        f"Meraki {interface_name} warm-spare VIP"
-                    ),
+                    description=vip_description,
                     parent=interface,
                     commit=commit,
                 )
@@ -809,9 +902,7 @@ class UpdateMerakiWanIPData(Script):
                     interface_name=vip_interface_name,
                     cidr=vip_cidr,
                     role="vip",
-                    description=(
-                        f"Meraki {interface_name} warm-spare VIP"
-                    ),
+                    description=vip_description,
                     commit=commit,
                 )
 
@@ -859,6 +950,8 @@ class UpdateMerakiWanIPData(Script):
 
         processed = 0
         skipped = 0
+        missing_netbox_site = 0
+        unresolved_meraki_network = 0
 
         for organization in organizations:
             organization_id = organization.get("id")
@@ -868,6 +961,10 @@ class UpdateMerakiWanIPData(Script):
             )
 
             if not organization_id:
+                self.log_warning(
+                    "Skipping Meraki organization without an ID: "
+                    f"name='{organization_name}'."
+                )
                 continue
 
             encoded_org_id = quote(
@@ -879,6 +976,11 @@ class UpdateMerakiWanIPData(Script):
                 meraki_devices = self.meraki_get_paginated(
                     session,
                     f"/organizations/{encoded_org_id}/devices",
+                )
+
+                meraki_networks = self.meraki_get_paginated(
+                    session,
+                    f"/organizations/{encoded_org_id}/networks",
                 )
 
                 uplink_statuses = self.meraki_get_paginated(
@@ -897,6 +999,14 @@ class UpdateMerakiWanIPData(Script):
 
             status_map = self.build_status_map(
                 uplink_statuses
+            )
+            network_map = self.build_network_map(
+                meraki_networks
+            )
+
+            self.log_info(
+                f"Meraki organization '{organization_name}' returned "
+                f"{len(meraki_networks)} network(s)."
             )
 
             mx_devices = [
@@ -944,6 +1054,22 @@ class UpdateMerakiWanIPData(Script):
                     skipped += 1
                     continue
 
+                site_name, used_meraki_fallback = (
+                    self.get_site_description(
+                        device=device,
+                        serial=serial,
+                        meraki_name=meraki_name,
+                        network_id=network_id,
+                        network_map=network_map,
+                    )
+                )
+
+                if used_meraki_fallback:
+                    missing_netbox_site += 1
+
+                    if site_name == "Unknown Site":
+                        unresolved_meraki_network += 1
+
                 settings = self.get_uplink_settings(
                     session,
                     serial,
@@ -969,9 +1095,16 @@ class UpdateMerakiWanIPData(Script):
                         )
 
                     warm_spare = warm_spare_cache[network_id]
+                else:
+                    self.log_info(
+                        f"Warm-spare lookup skipped for device "
+                        f"'{device.name}' (serial '{serial}') because "
+                        "the Meraki device has no network ID."
+                    )
 
                 wan1 = self.process_uplink(
                     device=device,
+                    site_name=site_name,
                     uplink_name="wan1",
                     uplink_settings=(
                         settings_interfaces.get("wan1") or {}
@@ -988,6 +1121,7 @@ class UpdateMerakiWanIPData(Script):
 
                 self.process_uplink(
                     device=device,
+                    site_name=site_name,
                     uplink_name="wan2",
                     uplink_settings=(
                         settings_interfaces.get("wan2") or {}
@@ -1032,5 +1166,8 @@ class UpdateMerakiWanIPData(Script):
         return (
             f"Meraki WAN synchronization completed in {mode} mode.\n"
             f"MX devices processed: {processed}\n"
-            f"MX devices skipped: {skipped}"
+            f"MX devices skipped: {skipped}\n"
+            f"MX devices missing NetBox site: {missing_netbox_site}\n"
+            f"MX devices with unresolved Meraki network: "
+            f"{unresolved_meraki_network}"
         )
