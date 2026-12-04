@@ -454,7 +454,7 @@ class UpdateMerakiWanIPData(Script):
         if interface:
             self.remove_old_interface_ips(
                 device=device,
-                interface=interface
+                interface=interface,
                 desired_cidr=cidr,
                 commit=commit,
             )
