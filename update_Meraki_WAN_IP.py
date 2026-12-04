@@ -365,8 +365,12 @@ class UpdateMerakiWanIPData(Script):
             assigned_object_type__app_label="dcim",
             assigned_object_type__model="interface",
             assigned_object_id=interface.pk,
-            address__family=4,
         )
+        
+        existing_ips = [
+            ip for ip in existing_ips
+            if ip.address and ip.address.version == 4
+        ]
 
         success = True
 
