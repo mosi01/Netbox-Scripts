@@ -4,22 +4,26 @@ Update Meraki WAN IP Data Script for NetBox
 This script synchronizes Cisco Meraki MX WAN IP addresses and warm-spare
 virtual IP addresses with NetBox.
 
-It performs the following actions:
-- Fetches Cisco Meraki organizations available to the supplied API key.
-- Fetches Meraki MX appliances from each organization.
-- Fetches configured WAN uplink settings for each MX.
-- Fetches warm-spare virtual IP information for each Meraki network.
-- Looks up each MX in NetBox by serial number and Cisco Meraki manufacturer.
-- Logs the exact NetBox lookup parameters used.
-- Creates or updates WAN1 and WAN2 interfaces as required.
-- Creates WAN1 VIP and WAN2 VIP virtual interfaces when virtual IPs exist.
-- Creates IP address objects using the configured Meraki CIDR.
-- Assigns each WAN address to the corresponding NetBox interface.
-- Assigns virtual IPs to virtual interfaces.
-- Sets WAN1 as the device primary IPv4 address.
-- If a WAN1 VIP exists, the WAN1 VIP becomes the primary IPv4 address.
+For static uplinks, the configured Meraki CIDR is used.
+
+For dynamic uplinks, the currently observed Meraki uplink IP is used with
+a /32 prefix because the Meraki uplink-status response does not provide
+the DHCP subnet mask.
+
+The script:
+- Fetches all Meraki organizations available to the API key.
+- Fetches MX devices from each organization.
+- Fetches configured WAN1 and WAN2 uplink settings.
+- Fetches current uplink status, IP, public IP, gateway, and DNS data.
+- Fetches warm-spare VIP information.
+- Looks up each MX in NetBox by serial number and manufacturer.
+- Logs the exact parameters used for NetBox lookups.
+- Creates WAN1 and WAN2 interfaces when missing.
+- Creates virtual WAN1 VIP and WAN2 VIP interfaces when required.
+- Removes outdated IPv4 addresses from managed WAN interfaces.
+- Creates and assigns the current WAN or VIP address.
+- Sets WAN1 as primary IPv4, or WAN1 VIP when a VIP exists.
 - Supports NetBox dry-run behavior through the commit parameter.
-- Prevents an IP address assigned to another object from being moved silently.
 
 Requirements:
 - NetBox 4.6.4.
@@ -50,8 +54,8 @@ class UpdateMerakiWanIPData(Script):
     class Meta:
         name = "Update Meraki WAN IP Data"
         description = (
-            "Synchronizes configured Meraki MX WAN and warm-spare virtual "
-            "IP addresses with NetBox."
+            "Synchronizes static and dynamic Meraki MX WAN addresses, "
+            "public WAN information, and warm-spare VIPs with NetBox."
         )
         field_order = ["api_key"]
 
@@ -60,12 +64,14 @@ class UpdateMerakiWanIPData(Script):
 
     def meraki_get(self, session, path, params=None):
         url = f"{self.base_url}{path}"
+
         response = session.get(
             url,
             params=params,
             timeout=self.request_timeout,
         )
         response.raise_for_status()
+
         return response.json()
 
     def meraki_get_paginated(self, session, path, params=None):
@@ -84,10 +90,11 @@ class UpdateMerakiWanIPData(Script):
             response.raise_for_status()
 
             page = response.json()
-            if isinstance(page, list):
-                results.extend(page)
-            else:
+
+            if not isinstance(page, list):
                 return page
+
+            results.extend(page)
 
             url = response.links.get("next", {}).get("url")
             request_params = None
@@ -99,6 +106,7 @@ class UpdateMerakiWanIPData(Script):
             return None
 
         value = value.strip()
+
         if not value:
             return None
 
@@ -107,7 +115,21 @@ class UpdateMerakiWanIPData(Script):
         except ValueError:
             return None
 
-    def get_ipv4_svi(self, uplink_data):
+    def normalize_dynamic_ip(self, value):
+        if not value:
+            return None
+
+        value = str(value).strip()
+
+        if not value:
+            return None
+
+        if "/" in value:
+            return self.normalize_cidr(value)
+
+        return self.normalize_cidr(f"{value}/32")
+
+    def get_ipv4_settings(self, uplink_data):
         if not isinstance(uplink_data, dict):
             return {}
 
@@ -119,118 +141,279 @@ class UpdateMerakiWanIPData(Script):
 
         return ipv4
 
-    def get_uplink_cidr(self, uplink_data):
-        ipv4 = self.get_ipv4_svi(uplink_data)
-        address = ipv4.get("address")
+    def get_assignment_mode(self, uplink_data):
+        assignment_mode = self.get_ipv4_settings(
+            uplink_data
+        ).get("assignmentMode")
 
-        if not address:
-            return None
+        return str(assignment_mode or "").lower()
+
+    def get_static_cidr(self, uplink_data):
+        address = self.get_ipv4_settings(
+            uplink_data
+        ).get("address")
 
         return self.normalize_cidr(address)
 
-    def get_prefix_length(self, cidr):
-        if not cidr:
+    def build_vip_cidr(self, virtual_ip, wan_cidr):
+        if not virtual_ip or not wan_cidr:
             return None
 
         try:
-            return ip_interface(cidr).network.prefixlen
+            prefix_length = ip_interface(
+                wan_cidr
+            ).network.prefixlen
         except ValueError:
             return None
 
-    def build_cidr(self, address, prefix_length):
-        if not address or prefix_length is None:
-            return None
+        virtual_ip = str(virtual_ip).strip()
 
-        address = str(address).strip()
+        if "/" in virtual_ip:
+            return self.normalize_cidr(virtual_ip)
 
-        if "/" in address:
-            return self.normalize_cidr(address)
+        return self.normalize_cidr(
+            f"{virtual_ip}/{prefix_length}"
+        )
 
-        return self.normalize_cidr(f"{address}/{prefix_length}")
-
-    def get_virtual_ip(self, warm_spare, interface_name):
+    def get_virtual_ip(self, warm_spare, uplink_name):
         if not isinstance(warm_spare, dict):
             return None
 
-        key = "virtualIp1" if interface_name == "wan1" else "virtualIp2"
+        key = "virtualIp1" if uplink_name == "wan1" else "virtualIp2"
         value = warm_spare.get(key)
 
-        if isinstance(value, str):
-            return value.strip() or None
+        if not value:
+            return None
 
-        return None
+        return str(value).strip() or None
 
-    def get_interface(self, device, interface_name):
+    def build_status_map(self, uplink_statuses):
+        status_map = {}
+
+        for device_status in uplink_statuses:
+            serial = device_status.get("serial")
+
+            if not serial:
+                continue
+
+            interfaces = {}
+
+            for uplink in device_status.get("uplinks") or []:
+                interface_name = str(
+                    uplink.get("interface") or ""
+                ).lower()
+
+                if interface_name:
+                    interfaces[interface_name] = uplink
+
+            status_map[serial] = interfaces
+
+        return status_map
+
+    def get_device(self, serial, manufacturer):
         self.log_info(
-            "NetBox interface lookup: "
-            f"device_id={device.pk}, device_name='{device.name}', "
-            f"name__iexact='{interface_name}'"
+            "NetBox device lookup: "
+            f"serial='{serial}', "
+            f"device_type__manufacturer_id={manufacturer.pk}, "
+            f"device_type__manufacturer__name='{manufacturer.name}'"
         )
 
-        return Interface.objects.filter(
-            device=device,
-            name__iexact=interface_name,
+        return Device.objects.filter(
+            serial=serial,
+            device_type__manufacturer=manufacturer,
         ).first()
 
-    def ensure_interface(
+    def get_or_create_interface(
         self,
         device,
-        interface_name,
+        name,
         interface_type,
         description,
+        parent,
         commit,
     ):
-        interface = self.get_interface(device, interface_name)
+        self.log_info(
+            "NetBox interface lookup: "
+            f"device_id={device.pk}, "
+            f"device_name='{device.name}', "
+            f"name__iexact='{name}'"
+        )
+
+        interface = Interface.objects.filter(
+            device=device,
+            name__iexact=name,
+        ).first()
 
         if interface:
-            self.log_info(
-                f"Found NetBox interface '{interface.name}' on "
-                f"device '{device.name}'."
-            )
-            return interface, False
+            changes = []
 
-        self.log_info(
-            f"No interface matching '{interface_name}' was found on "
-            f"device '{device.name}'."
-        )
+            if interface.description != description:
+                changes.append(
+                    f"description='{interface.description}' "
+                    f"to '{description}'"
+                )
+
+            if parent and interface.parent_id != parent.pk:
+                changes.append(
+                    f"parent to '{parent.name}'"
+                )
+
+            if changes and commit:
+                try:
+                    interface.description = description
+
+                    if parent:
+                        interface.parent = parent
+
+                    interface.full_clean()
+                    interface.save()
+
+                    self.log_success(
+                        f"Updated interface '{interface.name}' on "
+                        f"'{device.name}': {', '.join(changes)}."
+                    )
+                except Exception as error:
+                    self.log_failure(
+                        f"Failed to update interface '{interface.name}' "
+                        f"on '{device.name}': {error}"
+                    )
+
+            elif changes:
+                self.log_info(
+                    f"Dry run: would update interface '{interface.name}' "
+                    f"on '{device.name}': {', '.join(changes)}."
+                )
+
+            return interface
 
         if not commit:
             self.log_info(
-                f"Dry run: would create interface '{interface_name}' "
-                f"with type '{interface_type}' on '{device.name}'."
+                f"Dry run: would create interface '{name}' with type "
+                f"'{interface_type}' on '{device.name}'."
             )
-            return None, True
+            return None
 
         try:
             interface = Interface(
                 device=device,
-                name=interface_name,
+                name=name,
                 type=interface_type,
                 description=description,
                 enabled=True,
+                parent=parent,
             )
             interface.full_clean()
             interface.save()
 
             self.log_success(
-                f"Created interface '{interface_name}' with type "
+                f"Created interface '{name}' with type "
                 f"'{interface_type}' on '{device.name}'."
             )
-            return interface, True
+
+            return interface
 
         except Exception as error:
             self.log_failure(
-                f"Failed to create interface '{interface_name}' on "
+                f"Failed to create interface '{name}' on "
                 f"'{device.name}': {error}"
             )
-            return None, False
+            return None
 
-    def get_ip_address(self, cidr):
-        self.log_info(
-            f"NetBox IP address lookup: address='{cidr}'"
+    def clear_primary_reference(self, ip_address, commit):
+        devices = Device.objects.filter(
+            primary_ip4=ip_address
         )
 
-        return IPAddress.objects.filter(address=cidr).first()
+        for device in devices:
+            if not commit:
+                self.log_info(
+                    f"Dry run: would clear '{ip_address.address}' as "
+                    f"primary IPv4 on '{device.name}'."
+                )
+                continue
+
+            try:
+                device.primary_ip4 = None
+                device.full_clean()
+                device.save()
+
+                self.log_success(
+                    f"Cleared '{ip_address.address}' as primary IPv4 "
+                    f"on '{device.name}'."
+                )
+
+            except Exception as error:
+                self.log_failure(
+                    f"Failed to clear primary IPv4 on "
+                    f"'{device.name}': {error}"
+                )
+                return False
+
+        return True
+
+    def remove_old_interface_ips(
+        self,
+        device,
+        interface,
+        desired_cidr,
+        commit,
+    ):
+        if not interface:
+            return True
+
+        existing_ips = IPAddress.objects.filter(
+            assigned_object_type__app_label="dcim",
+            assigned_object_type__model="interface",
+            assigned_object_id=interface.pk,
+            address__family=4,
+        )
+
+        success = True
+
+        for existing_ip in existing_ips:
+            if str(existing_ip.address) == desired_cidr:
+                continue
+
+            self.log_info(
+                "NetBox old WAN IP lookup result: "
+                f"device='{device.name}', "
+                f"interface='{interface.name}', "
+                f"address='{existing_ip.address}'"
+            )
+
+            if not self.clear_primary_reference(
+                existing_ip,
+                commit,
+            ):
+                success = False
+                continue
+
+            if not commit:
+                self.log_info(
+                    f"Dry run: would delete old IP address "
+                    f"'{existing_ip.address}' from "
+                    f"'{device.name}/{interface.name}'."
+                )
+                continue
+
+            try:
+                old_address = str(existing_ip.address)
+                existing_ip.delete()
+
+                self.log_success(
+                    f"Deleted old IP address '{old_address}' from "
+                    f"'{device.name}/{interface.name}'."
+                )
+
+            except Exception as error:
+                success = False
+                self.log_failure(
+                    f"Failed to delete old IP address "
+                    f"'{existing_ip.address}' from "
+                    f"'{device.name}/{interface.name}': {error}"
+                )
+
+        return success
 
     def ensure_ip_address(
         self,
@@ -242,79 +425,73 @@ class UpdateMerakiWanIPData(Script):
         description,
         commit,
     ):
-        existing_ip = self.get_ip_address(cidr)
+        if not cidr:
+            return None
 
-        if existing_ip:
-            assigned_object = existing_ip.assigned_object
+        self.log_info(
+            "NetBox IP address lookup: "
+            f"address='{cidr}'"
+        )
 
-            if assigned_object == interface:
-                changes = []
+        existing_ip = IPAddress.objects.filter(
+             address=cidr
+        ).first()
 
-                if role and existing_ip.role != role:
-                    changes.append(
-                        f"role: {existing_ip.role or 'none'} -> {role}"
-                    )
-
-                if existing_ip.description != description:
-                    changes.append(
-                        f"description: '{existing_ip.description}' -> "
-                        f"'{description}'"
-                    )
-
-                if changes:
-                    if commit:
-                        try:
-                            existing_ip.role = role
-                            existing_ip.description = description
-                            existing_ip.full_clean()
-                            existing_ip.save()
-
-                            self.log_success(
-                                f"Updated IP address '{cidr}' on "
-                                f"'{device.name}/{interface_name}': "
-                                + ", ".join(changes)
-                            )
-                        except Exception as error:
-                            self.log_failure(
-                                f"Failed to update IP address '{cidr}' on "
-                                f"'{device.name}/{interface_name}': {error}"
-                            )
-                            return None
-                    else:
-                        self.log_info(
-                            f"Dry run: would update IP address '{cidr}' on "
-                            f"'{device.name}/{interface_name}': "
-                            + ", ".join(changes)
-                        )
-                else:
-                    self.log_info(
-                        f"IP address '{cidr}' is already assigned to "
-                        f"'{device.name}/{interface_name}'."
-                    )
-
-                return existing_ip
-
-            if assigned_object is not None:
+        if existing_ip and existing_ip.assigned_object:
+            if existing_ip.assigned_object != interface:
                 self.log_failure(
-                    f"IP address '{cidr}' already exists in NetBox and is "
-                    f"assigned to another object: {assigned_object}. "
+                    f"IP address '{cidr}' already exists in NetBox and "
+                    f"is assigned to another object: "
+                    f"'{existing_ip.assigned_object}'. "
                     "The address was not moved."
                 )
                 return None
 
-            if not interface:
+        if interface:
+            self.remove_old_interface_ips(
+                device=device,
+                interface=interface
+                desired_cidr=cidr,
+                commit=commit,
+            )
+
+        if existing_ip:
+            changes = []
+
+            if existing_ip.assigned_object != interface:
+                changes.append(
+                    f"assignment to '{device.name}/{interface_name}'"
+                )
+
+            if existing_ip.role != role:
+                changes.append(
+                    f"role from '{existing_ip.role or 'none'}' "
+                    f"to '{role or 'none'}'"
+                )
+
+            if existing_ip.description != description:
+                changes.append("description")
+
+            if not changes:
                 self.log_info(
-                    f"Dry run: would assign existing unassigned IP address "
-                    f"'{cidr}' to '{device.name}/{interface_name}'."
+                    f"IP address '{cidr}' is already assigned to "
+                    f"'{device.name}/{interface_name}'."
                 )
                 return existing_ip
 
             if not commit:
                 self.log_info(
-                    f"Dry run: would assign existing unassigned IP address "
-                    f"'{cidr}' to '{device.name}/{interface_name}'."
+                    f"Dry run: would update IP address '{cidr}': "
+                    f"{', '.join(changes)}."
                 )
                 return existing_ip
+
+            if not interface:
+                self.log_failure(
+                    f"Cannot assign '{cidr}' because interface "
+                    f"'{interface_name}' does not exist."
+                )
+                return None
 
             try:
                 existing_ip.assigned_object = interface
@@ -324,29 +501,29 @@ class UpdateMerakiWanIPData(Script):
                 existing_ip.save()
 
                 self.log_success(
-                    f"Assigned existing IP address '{cidr}' to "
+                    f"Updated IP address '{cidr}' and assigned it to "
                     f"'{device.name}/{interface_name}'."
                 )
+
                 return existing_ip
 
             except Exception as error:
                 self.log_failure(
-                    f"Failed to assign existing IP address '{cidr}' to "
-                    f"'{device.name}/{interface_name}': {error}"
+                    f"Failed to update IP address '{cidr}': {error}"
                 )
                 return None
 
-        if not interface:
+        if not commit:
             self.log_info(
-                f"Dry run: would create IP address '{cidr}' and assign it "
-                f"to '{device.name}/{interface_name}'."
+                f"Dry run: would create IP address '{cidr}' and "
+                f"assign it to '{device.name}/{interface_name}'."
             )
             return None
 
-        if not commit:
-            self.log_info(
-                f"Dry run: would create IP address '{cidr}' and assign it "
-                f"to '{device.name}/{interface_name}'."
+        if not interface:
+            self.log_failure(
+                f"Cannot create '{cidr}' because interface "
+                f"'{interface_name}' does not exist."
             )
             return None
 
@@ -365,6 +542,7 @@ class UpdateMerakiWanIPData(Script):
                 f"Created IP address '{cidr}' and assigned it to "
                 f"'{device.name}/{interface_name}'."
             )
+
             return ip_address
 
         except Exception as error:
@@ -379,23 +557,26 @@ class UpdateMerakiWanIPData(Script):
         device,
         ip_address,
         cidr,
-        source_name,
+        source,
         commit,
     ):
+        if not cidr:
+            return
+
         if not ip_address:
             if not commit:
                 self.log_info(
-                    f"Dry run: would set '{cidr}' from '{source_name}' as "
-                    f"the primary IPv4 address of '{device.name}'."
+                    f"Dry run: would set '{cidr}' from '{source}' as "
+                    f"primary IPv4 on '{device.name}'."
                 )
-            return False
+            return
 
         if device.primary_ip4_id == ip_address.pk:
             self.log_info(
-                f"IP address '{cidr}' is already the primary IPv4 "
-                f"address of '{device.name}'."
+                f"'{cidr}' is already primary IPv4 on "
+                f"'{device.name}'."
             )
-            return True
+            return
 
         old_primary = (
             str(device.primary_ip4.address)
@@ -405,10 +586,11 @@ class UpdateMerakiWanIPData(Script):
 
         if not commit:
             self.log_info(
-                f"Dry run: would change primary IPv4 on '{device.name}' "
-                f"from '{old_primary}' to '{cidr}' using '{source_name}'."
+                f"Dry run: would change primary IPv4 on "
+                f"'{device.name}' from '{old_primary}' to "
+                f"'{cidr}' using '{source}'."
             )
-            return True
+            return
 
         try:
             device.primary_ip4 = ip_address
@@ -417,47 +599,14 @@ class UpdateMerakiWanIPData(Script):
 
             self.log_success(
                 f"Changed primary IPv4 on '{device.name}' from "
-                f"'{old_primary}' to '{cidr}' using '{source_name}'."
+                f"'{old_primary}' to '{cidr}' using '{source}'."
             )
-            return True
 
         except Exception as error:
             self.log_failure(
                 f"Failed to set '{cidr}' as primary IPv4 on "
                 f"'{device.name}': {error}"
             )
-            return False
-
-    def get_warm_spare(self, session, network_id):
-        encoded_network_id = quote(str(network_id), safe="")
-
-        try:
-            return self.meraki_get(
-                session,
-                f"/networks/{encoded_network_id}/appliance/warmSpare",
-            )
-        except requests.HTTPError as error:
-            status_code = error.response.status_code
-
-            if status_code in (400, 404):
-                self.log_info(
-                    f"No warm-spare configuration was returned for "
-                    f"Meraki network '{network_id}'."
-                )
-                return {}
-
-            self.log_failure(
-                f"Failed to fetch warm-spare configuration for "
-                f"Meraki network '{network_id}': {error}"
-            )
-            return {}
-
-        except Exception as error:
-            self.log_failure(
-                f"Failed to fetch warm-spare configuration for "
-                f"Meraki network '{network_id}': {error}"
-            )
-            return {}
 
     def get_uplink_settings(self, session, serial):
         encoded_serial = quote(str(serial), safe="")
@@ -469,32 +618,115 @@ class UpdateMerakiWanIPData(Script):
             )
         except Exception as error:
             self.log_failure(
-                f"Failed to fetch uplink settings for Meraki device "
-                f"serial '{serial}': {error}"
+                f"Failed to fetch uplink settings for serial "
+                f"'{serial}': {error}"
             )
             return {}
+
+    def get_warm_spare(self, session, network_id):
+        encoded_network_id = quote(str(network_id), safe="")
+
+        try:
+            return self.meraki_get(
+                session,
+                f"/networks/{encoded_network_id}/appliance/warmSpare",
+            )
+        except requests.HTTPError as error:
+            if error.response.status_code in (400, 404):
+                self.log_info(
+                    f"No warm-spare configuration found for "
+                    f"Meraki network '{network_id}'."
+                )
+                return {}
+
+            self.log_failure(
+                f"Failed to fetch warm-spare configuration for "
+                f"network '{network_id}': {error}"
+            )
+            return {}
+        except Exception as error:
+            self.log_failure(
+                f"Failed to fetch warm-spare configuration for "
+                f"network '{network_id}': {error}"
+            )
+            return {}
+
+    def determine_wan_cidr(
+        self,
+        device,
+        uplink_name,
+        uplink_settings,
+        uplink_status,
+    ):
+        assignment_mode = self.get_assignment_mode(
+            uplink_settings
+        )
+        static_cidr = self.get_static_cidr(
+            uplink_settings
+        )
+
+        if static_cidr:
+            self.log_info(
+                f"Meraki {uplink_name.upper()} on '{device.name}' "
+                f"is static. Using configured address "
+                f"'{static_cidr}'."
+            )
+            return static_cidr, "static"
+
+        observed_ip = uplink_status.get("ip")
+        public_ip = uplink_status.get("publicIp")
+        gateway = uplink_status.get("gateway")
+        status = uplink_status.get("status")
+        dns = uplink_status.get("dns") or []
+
+        self.log_info(
+            f"Meraki {uplink_name.upper()} status for "
+            f"'{device.name}': assignment_mode="
+            f"'{assignment_mode or 'unknown'}', "
+            f"status='{status or 'unknown'}', "
+            f"ip='{observed_ip or 'none'}', "
+            f"public_ip='{public_ip or 'none'}', "
+            f"gateway='{gateway or 'none'}', "
+            f"dns='{dns}'."
+        )
+
+        dynamic_cidr = self.normalize_dynamic_ip(
+            observed_ip
+        )
+
+        if dynamic_cidr:
+            self.log_info(
+                f"Using observed dynamic address '{dynamic_cidr}' "
+                f"for '{device.name}/{uplink_name.upper()}'. "
+                "A /32 prefix is used because the DHCP subnet mask "
+                "is not included in the Meraki uplink-status data."
+            )
+            return dynamic_cidr, "dynamic"
+
+        self.log_failure(
+            f"No static or observed dynamic WAN IP was available for "
+            f"'{device.name}/{uplink_name.upper()}'."
+        )
+
+        return None, assignment_mode or "unknown"
 
     def process_uplink(
         self,
         device,
         uplink_name,
-        uplink_data,
+        uplink_settings,
+        uplink_status,
         virtual_ip,
         commit,
     ):
-        wan_cidr = self.get_uplink_cidr(uplink_data)
+        wan_cidr, assignment_mode = self.determine_wan_cidr(
+            device=device,
+            uplink_name=uplink_name,
+            uplink_settings=uplink_settings,
+            uplink_status=uplink_status,
+        )
 
         if not wan_cidr:
-            assignment_mode = self.get_ipv4_svi(
-                uplink_data
-            ).get("assignmentMode")
-
-            self.log_info(
-                f"No configured static IPv4 CIDR was found for "
-                f"'{device.name}/{uplink_name.upper()}'. "
-                f"Meraki assignment mode: "
-                f"'{assignment_mode or 'unknown'}'."
-            )
             return {
                 "wan_ip": None,
                 "wan_cidr": None,
@@ -502,23 +734,40 @@ class UpdateMerakiWanIPData(Script):
                 "vip_cidr": None,
             }
 
-        physical_interface_name = uplink_name.upper()
+        interface_name = uplink_name.upper()
+        public_ip = uplink_status.get("publicIp")
+        gateway = uplink_status.get("gateway")
+        uplink_state = uplink_status.get("status")
 
-        physical_interface, _ = self.ensure_interface(
+        description = (
+            f"Meraki {interface_name} {assignment_mode} uplink"
+        )
+
+        if public_ip:
+            description += f"; public IP {public_ip}"
+
+        if gateway:
+            description += f"; gateway {gateway}"
+
+        if uplink_state:
+            description += f"; status {uplink_state}"
+
+        interface = self.get_or_create_interface(
             device=device,
-            interface_name=physical_interface_name,
+            name=interface_name,
             interface_type="1000base-t",
-            description=f"Meraki {physical_interface_name} uplink",
+            description=description,
+            parent=None,
             commit=commit,
         )
 
         wan_ip = self.ensure_ip_address(
             device=device,
-            interface=physical_interface,
-            interface_name=physical_interface_name,
+            interface=interface,
+            interface_name=interface_name,
             cidr=wan_cidr,
             role=None,
-            description=f"Meraki {physical_interface_name} WAN address",
+            description=description,
             commit=commit,
         )
 
@@ -526,42 +775,38 @@ class UpdateMerakiWanIPData(Script):
         vip_cidr = None
 
         if virtual_ip:
-            prefix_length = self.get_prefix_length(wan_cidr)
-            vip_cidr = self.build_cidr(
+            vip_cidr = self.build_vip_cidr(
                 virtual_ip,
-                prefix_length,
+                wan_cidr,
             )
 
             if not vip_cidr:
                 self.log_failure(
-                    f"Meraki returned invalid virtual IP '{virtual_ip}' "
-                    f"for '{device.name}/{physical_interface_name}'."
+                    f"Invalid VIP '{virtual_ip}' for "
+                    f"'{device.name}/{interface_name}'."
                 )
             else:
-                virtual_interface_name = (
-                    f"{physical_interface_name} VIP"
-                )
+                vip_interface_name = f"{interface_name} VIP"
 
-                virtual_interface, _ = self.ensure_interface(
+                vip_interface = self.get_or_create_interface(
                     device=device,
-                    interface_name=virtual_interface_name,
+                    name=vip_interface_name,
                     interface_type="virtual",
                     description=(
-                        f"Meraki {physical_interface_name} "
-                        "warm-spare virtual interface"
+                        f"Meraki {interface_name} warm-spare VIP"
                     ),
+                    parent=interface,
                     commit=commit,
                 )
 
                 vip_ip = self.ensure_ip_address(
                     device=device,
-                    interface=virtual_interface,
-                    interface_name=virtual_interface_name,
+                    interface=vip_interface,
+                    interface_name=vip_interface_name,
                     cidr=vip_cidr,
                     role="vip",
                     description=(
-                        f"Meraki {physical_interface_name} "
-                        "warm-spare virtual IP"
+                        f"Meraki {interface_name} warm-spare VIP"
                     ),
                     commit=commit,
                 )
@@ -574,33 +819,25 @@ class UpdateMerakiWanIPData(Script):
         }
 
     def run(self, data, commit):
-        api_key = data["api_key"]
-
         session = requests.Session()
         session.headers.update(
             {
-                "X-Cisco-Meraki-API-Key": api_key,
+                "X-Cisco-Meraki-API-Key": data["api_key"],
                 "Accept": "application/json",
-                "Content-Type": "application/json",
             }
         )
 
-        manufacturer_lookup = {
-            "name": "Cisco Meraki",
-        }
-
         self.log_info(
-            "NetBox manufacturer lookup: "
-            "name='Cisco Meraki'"
+            "NetBox manufacturer lookup: name='Cisco Meraki'"
         )
 
         manufacturer = Manufacturer.objects.filter(
-            **manufacturer_lookup
+            name="Cisco Meraki"
         ).first()
 
         if not manufacturer:
             self.log_failure(
-                "Manufacturer 'Cisco Meraki' was not found in NetBox. "
+                "Manufacturer 'Cisco Meraki' was not found. "
                 "Lookup parameter: name='Cisco Meraki'."
             )
             return
@@ -616,30 +853,20 @@ class UpdateMerakiWanIPData(Script):
             )
             return
 
-        if not organizations:
-            self.log_failure(
-                "No Meraki organizations were returned for the API key."
-            )
-            return
-
-        processed_devices = 0
-        skipped_devices = 0
-        processed_organizations = 0
+        processed = 0
+        skipped = 0
 
         for organization in organizations:
             organization_id = organization.get("id")
-            organization_name = organization.get("name", organization_id)
+            organization_name = organization.get(
+                "name",
+                organization_id,
+            )
 
             if not organization_id:
-                self.log_failure(
-                    f"Skipping Meraki organization without an ID: "
-                    f"{organization}"
-                )
                 continue
 
-            processed_organizations += 1
-
-            encoded_organization_id = quote(
+            encoded_org_id = quote(
                 str(organization_id),
                 safe="",
             )
@@ -647,30 +874,34 @@ class UpdateMerakiWanIPData(Script):
             try:
                 meraki_devices = self.meraki_get_paginated(
                     session,
+                    f"/organizations/{encoded_org_id}/devices",
+                )
+
+                uplink_statuses = self.meraki_get_paginated(
+                    session,
                     (
-                        f"/organizations/{encoded_organization_id}"
-                        "/devices"
+                        f"/organizations/{encoded_org_id}"
+                        "/appliance/uplink/statuses"
                     ),
                 )
             except Exception as error:
                 self.log_failure(
-                    f"Failed to fetch devices for Meraki organization "
-                    f"'{organization_name}' ({organization_id}): {error}"
+                    f"Failed to fetch data for organization "
+                    f"'{organization_name}': {error}"
                 )
                 continue
 
+            status_map = self.build_status_map(
+                uplink_statuses
+            )
+
             mx_devices = [
-                meraki_device
-                for meraki_device in meraki_devices
+                device
+                for device in meraki_devices
                 if str(
-                    meraki_device.get("model", "")
+                    device.get("model", "")
                 ).upper().startswith("MX")
             ]
-
-            self.log_info(
-                f"Meraki organization '{organization_name}' returned "
-                f"{len(mx_devices)} MX device(s)."
-            )
 
             warm_spare_cache = {}
 
@@ -685,57 +916,42 @@ class UpdateMerakiWanIPData(Script):
 
                 if not serial:
                     self.log_failure(
-                        f"Skipping Meraki MX '{meraki_name}' because "
-                        "it has no serial number."
+                        f"Skipping MX '{meraki_name}' because it "
+                        "has no serial number."
                     )
-                    skipped_devices += 1
+                    skipped += 1
                     continue
 
-                self.log_info(
-                    "NetBox device lookup: "
-                    f"serial='{serial}', "
-                    f"device_type__manufacturer_id={manufacturer.pk}, "
-                    f"device_type__manufacturer__name="
-                    f"'{manufacturer.name}'."
+                device = self.get_device(
+                    serial,
+                    manufacturer,
                 )
 
-                netbox_device = Device.objects.filter(
-                    serial=serial,
-                    device_type__manufacturer=manufacturer,
-                ).first()
-
-                if not netbox_device:
+                if not device:
                     self.log_failure(
-                        f"Meraki MX '{meraki_name}' model '{model}' was "
-                        f"not found in NetBox. Lookup parameters: "
+                        f"Meraki MX '{meraki_name}', model '{model}', "
+                        f"was not found in NetBox. Lookup parameters: "
                         f"serial='{serial}', "
                         f"device_type__manufacturer_id="
                         f"{manufacturer.pk}, "
                         f"device_type__manufacturer__name="
                         f"'{manufacturer.name}'. Device skipped."
                     )
-                    skipped_devices += 1
+                    skipped += 1
                     continue
 
-                self.log_success(
-                    f"Found NetBox device '{netbox_device.name}' using "
-                    f"Meraki serial '{serial}'."
-                )
-
-                uplink_settings = self.get_uplink_settings(
+                settings = self.get_uplink_settings(
                     session,
                     serial,
                 )
 
-                interfaces = uplink_settings.get("interfaces") or {}
-
-                if not isinstance(interfaces, dict):
-                    self.log_failure(
-                        f"Unexpected uplink settings response for "
-                        f"'{meraki_name}' ({serial})."
-                    )
-                    skipped_devices += 1
-                    continue
+                settings_interfaces = (
+                    settings.get("interfaces") or {}
+                )
+                status_interfaces = status_map.get(
+                    serial,
+                    {},
+                )
 
                 warm_spare = {}
 
@@ -749,16 +965,16 @@ class UpdateMerakiWanIPData(Script):
                         )
 
                     warm_spare = warm_spare_cache[network_id]
-                else:
-                    self.log_info(
-                        f"Meraki MX '{meraki_name}' ({serial}) has no "
-                        "network ID. Warm-spare lookup was skipped."
-                    )
 
-                wan1_result = self.process_uplink(
-                    device=netbox_device,
+                wan1 = self.process_uplink(
+                    device=device,
                     uplink_name="wan1",
-                    uplink_data=interfaces.get("wan1") or {},
+                    uplink_settings=(
+                        settings_interfaces.get("wan1") or {}
+                    ),
+                    uplink_status=(
+                        status_interfaces.get("wan1") or {}
+                    ),
                     virtual_ip=self.get_virtual_ip(
                         warm_spare,
                         "wan1",
@@ -767,9 +983,14 @@ class UpdateMerakiWanIPData(Script):
                 )
 
                 self.process_uplink(
-                    device=netbox_device,
+                    device=device,
                     uplink_name="wan2",
-                    uplink_data=interfaces.get("wan2") or {},
+                    uplink_settings=(
+                        settings_interfaces.get("wan2") or {}
+                    ),
+                    uplink_status=(
+                        status_interfaces.get("wan2") or {}
+                    ),
                     virtual_ip=self.get_virtual_ip(
                         warm_spare,
                         "wan2",
@@ -777,36 +998,35 @@ class UpdateMerakiWanIPData(Script):
                     commit=commit,
                 )
 
-                if wan1_result["vip_cidr"]:
+                if wan1["vip_cidr"]:
                     self.set_primary_ipv4(
-                        device=netbox_device,
-                        ip_address=wan1_result["vip_ip"],
-                        cidr=wan1_result["vip_cidr"],
-                        source_name="WAN1 VIP",
+                        device=device,
+                        ip_address=wan1["vip_ip"],
+                        cidr=wan1["vip_cidr"],
+                        source="WAN1 VIP",
                         commit=commit,
                     )
-                elif wan1_result["wan_cidr"]:
+                elif wan1["wan_cidr"]:
                     self.set_primary_ipv4(
-                        device=netbox_device,
-                        ip_address=wan1_result["wan_ip"],
-                        cidr=wan1_result["wan_cidr"],
-                        source_name="WAN1",
+                        device=device,
+                        ip_address=wan1["wan_ip"],
+                        cidr=wan1["wan_cidr"],
+                        source="WAN1",
                         commit=commit,
                     )
                 else:
                     self.log_info(
                         f"Primary IPv4 was not changed for "
-                        f"'{netbox_device.name}' because no configured "
-                        "WAN1 static IPv4 address was available."
+                        f"'{device.name}' because no WAN1 address "
+                        "was available."
                     )
 
-                processed_devices += 1
+                processed += 1
 
-        mode = "committed" if commit else "dry run"
+        mode = "commit" if commit else "dry-run"
 
         return (
-            f"Meraki WAN IP synchronization completed in {mode} mode.\n"
-            f"Organizations processed: {processed_organizations}\n"
-            f"MX devices processed: {processed_devices}\n"
-            f"MX devices skipped: {skipped_devices}"
+            f"Meraki WAN synchronization completed in {mode} mode.\n"
+            f"MX devices processed: {processed}\n"
+            f"MX devices skipped: {skipped}"
         )
