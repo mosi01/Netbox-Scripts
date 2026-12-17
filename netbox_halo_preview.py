@@ -40,7 +40,7 @@ def extract(payload, names):
 
 class MerakiHaloUpsertV8(Script):
     class Meta:
-        name = 'Halo DEV - Meraki Extended Fields v10'
+        name = 'Halo DEV - Meraki Extended Fields v11'
         description = 'Preview or synchronize first 10 Cisco Meraki devices with additional Halo fields.'
         commit_default = False
 
@@ -172,19 +172,12 @@ class MerakiHaloUpsertV8(Script):
                 # NetBox Asset Tag is intentionally used for Halo Mac Address as requested.
                 # This is not necessarily an actual interface MAC address.
                 custom = device.custom_field_data or {}
-                # NetBox stores custom fields under their internal names, not display labels.
-                # Accept e.g. firmware_version, FirmwareVersion, firmware-version.
-                def normalized_key(key):
-                    return ''.join(c for c in str(key).casefold() if c.isalnum())
-                firmware_keys = [k for k in custom if normalized_key(k) == 'firmwareversion']
-                firmware = custom.get(firmware_keys[0]) if len(firmware_keys) == 1 else None
-                if len(firmware_keys) != 1:
-                    self.log_warning('{}: Firmware Version field not uniquely resolved. Available custom field keys: {}'.format(
-                        device.name, sorted(custom.keys())))
-                elif firmware in (None, ''):
-                    self.log_info('{}: Firmware Version field {} is empty.'.format(device.name, firmware_keys[0]))
+                # Confirmed NetBox custom field internal name from the execution log.
+                firmware = custom.get('lindab_firmware_ver')
+                if firmware in (None, ''):
+                    self.log_warning('{}: lindab_firmware_ver is empty; preserving existing Halo Version Number.'.format(device.name))
                 else:
-                    self.log_info('{}: Firmware Version from {} = {}'.format(device.name, firmware_keys[0], firmware))
+                    self.log_info('{}: Firmware Version = {}'.format(device.name, firmware))
                 extra_values = {
                     'manufacturer': device.device_type.manufacturer.name if device.device_type.manufacturer else '',
                     'location': device.site.name if device.site else '',
