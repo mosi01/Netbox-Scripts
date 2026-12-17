@@ -11,7 +11,7 @@ class PreviewHaloFortinetDevices(Script):
 
     def run(self, data, commit):
         devices = (
-            Device.objects.filter(device_type__manufacturer__name__iexact="Fortinet")
+            Device.objects.filter(device_type__manufacturer__name__iexact="Cisco Meraki")
             .order_by("pk")[:10]
         )
         count = 0
