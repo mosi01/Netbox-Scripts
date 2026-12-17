@@ -40,7 +40,7 @@ def extract(payload, names):
 
 class MerakiHaloUpsertV8(Script):
     class Meta:
-        name = 'Halo DEV - Meraki Extended Fields v9'
+        name = 'Halo DEV - Meraki Extended Fields v10'
         description = 'Preview or synchronize first 10 Cisco Meraki devices with additional Halo fields.'
         commit_default = False
 
@@ -172,10 +172,19 @@ class MerakiHaloUpsertV8(Script):
                 # NetBox Asset Tag is intentionally used for Halo Mac Address as requested.
                 # This is not necessarily an actual interface MAC address.
                 custom = device.custom_field_data or {}
-                firmware_keys = [k for k in custom if norm(k).replace('_', ' ') == 'firmware version']
+                # NetBox stores custom fields under their internal names, not display labels.
+                # Accept e.g. firmware_version, FirmwareVersion, firmware-version.
+                def normalized_key(key):
+                    return ''.join(c for c in str(key).casefold() if c.isalnum())
+                firmware_keys = [k for k in custom if normalized_key(k) == 'firmwareversion']
                 firmware = custom.get(firmware_keys[0]) if len(firmware_keys) == 1 else None
                 if len(firmware_keys) != 1:
-                    self.log_warning('{}: NetBox Firmware Version custom field not uniquely found; blank.'.format(device.name))
+                    self.log_warning('{}: Firmware Version field not uniquely resolved. Available custom field keys: {}'.format(
+                        device.name, sorted(custom.keys())))
+                elif firmware in (None, ''):
+                    self.log_info('{}: Firmware Version field {} is empty.'.format(device.name, firmware_keys[0]))
+                else:
+                    self.log_info('{}: Firmware Version from {} = {}'.format(device.name, firmware_keys[0], firmware))
                 extra_values = {
                     'manufacturer': device.device_type.manufacturer.name if device.device_type.manufacturer else '',
                     'location': device.site.name if device.site else '',
@@ -184,6 +193,9 @@ class MerakiHaloUpsertV8(Script):
                     'serial number': device.serial or '',
                     'version number': str(firmware) if firmware is not None else '',
                 }
+                # Do not overwrite a populated Halo Version Number with an unresolved/empty value.
+                if firmware in (None, ''):
+                    extra_values.pop('version number')
                 self.log_info('{} extra field values: {}'.format(device.name, extra_values))
                 payload = {'assettype_id': ASSET_TYPE, 'site_id': as_int(site['id']),
                     'inventory_number': device.name,
