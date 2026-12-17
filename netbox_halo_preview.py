@@ -1,4 +1,4 @@
-"""NetBox 4.5 custom script: limited Cisco Meraki to Halo DEV test import."""
+"""NetBox 4.5 custom script: inspect site matching, then import eligible Meraki devices to Halo DEV."""
 import requests
 from django import forms
 from extras.scripts import Script, StringVar, BooleanVar
@@ -10,108 +10,127 @@ TENANT = 'LindabEuropedev'
 TYPE_ID = 168
 
 
-def rows(payload, names):
+def unpack(payload, keys):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for name in names:
-            if isinstance(payload.get(name), list):
-                return payload[name]
+        for key in keys:
+            if isinstance(payload.get(key), list):
+                return payload[key]
     return None
 
 
 class ImportMerakiToHaloDev(Script):
     class Meta:
-        name = 'Halo DEV - Import 10 Cisco Meraki Devices'
-        description = 'Import first ten Cisco Meraki devices with optional dynamic site mapping.'
+        name = 'Halo DEV - Meraki Import with Site Match Logging'
+        description = 'Show site names and IDs; only import devices with exactly one matching Halo site.'
         commit_default = False
 
-    halo_client_secret = StringVar(
-        label='Halo DEV Client Secret', widget=forms.PasswordInput(render_value=False))
+    halo_client_secret = StringVar(label='Halo DEV Client Secret', widget=forms.PasswordInput(render_value=False))
     create_assets = BooleanVar(label='Create assets in Halo DEV', default=False)
 
     def run(self, data, commit):
-        devices = list(Device.objects.filter(
-            device_type__manufacturer__name__iexact='Cisco Meraki').order_by('pk')[:10])
+        devices = list(Device.objects.filter(device_type__manufacturer__name__iexact='Cisco Meraki').order_by('pk')[:10])
         for d in devices:
-            self.log_info('NetBox ID={} Host={} Site={} IP={}'.format(
+            self.log_info('NetBox device ID={} Host={} Site={} (ID={}) IP={}'.format(
                 d.pk, d.name, d.site.name if d.site else '(none)',
-                str(d.primary_ip.address) if d.primary_ip else '(none)'))
-        if not data['create_assets']:
-            self.log_success('Preview only. No Halo writes.')
-            return
+                d.site_id or '(none)', str(d.primary_ip.address) if d.primary_ip else '(none)'))
         try:
-            auth = requests.post(BASE + '/auth/token', params={'tenant': TENANT},
+            token_response = requests.post(BASE + '/auth/token', params={'tenant': TENANT},
                 data={'grant_type': 'client_credentials', 'client_id': CLIENT_ID,
                       'client_secret': data['halo_client_secret'], 'scope': 'all'}, timeout=20)
-            auth.raise_for_status()
-            headers = {'Authorization': 'Bearer ' + auth.json()['access_token'],
+            token_response.raise_for_status()
+            headers = {'Authorization': 'Bearer ' + token_response.json()['access_token'],
                        'Accept': 'application/json'}
-            meta = requests.get(BASE + '/api/AssetType/{}'.format(TYPE_ID),
-                                headers=headers, timeout=20)
+            site_response = requests.get(BASE + '/api/Site', headers=headers,
+                                         params={'page_size': 1000}, timeout=20)
+            site_response.raise_for_status()
+            sites = unpack(site_response.json(), ('sites', 'results'))
+            if sites is None:
+                self.log_failure('Halo site response format not recognized; no assets created.')
+                return
+            self.log_info('Halo site records returned: {}'.format(len(sites)))
+            for site in sites:
+                if isinstance(site, dict):
+                    self.log_info('Halo Site: {} | ID={} | Client ID={}'.format(
+                        site.get('name'), site.get('id'), site.get('client_id')))
+            eligible = []
+            skipped = 0
+            for device in devices:
+                source = device.site.name if device.site else None
+                matches = [s for s in sites if isinstance(s, dict) and source and
+                           str(s.get('name', '')).strip().casefold() == source.strip().casefold()]
+                if not source:
+                    self.log_warning('NO MATCH: {} (NetBox ID={}): no NetBox site. SKIP.'.format(device.name, device.pk))
+                elif len(matches) == 0:
+                    self.log_warning('NO MATCH: {} (NetBox site={} ID={}): no Halo site. SKIP.'.format(
+                        device.name, source, device.site_id))
+                elif len(matches) > 1:
+                    self.log_warning('AMBIGUOUS: {} NetBox site={} (ID={}); Halo candidates={}. SKIP.'.format(
+                        device.name, source, device.site_id,
+                        [(s.get('name'), s.get('id')) for s in matches]))
+                else:
+                    site = matches[0]
+                    self.log_success('MATCH: {} NetBox site={} (ID={}) -> Halo site={} (ID={}).'.format(
+                        device.name, source, device.site_id, site.get('name'), site.get('id')))
+                    eligible.append((device, site))
+                    continue
+                skipped += 1
+            self.log_info('Site matching summary: {} matched, {} skipped.'.format(len(eligible), skipped))
+            if not data['create_assets']:
+                self.log_success('Preview complete; no Halo assets created.')
+                return
+            meta = requests.get(BASE + '/api/AssetType/{}'.format(TYPE_ID), headers=headers, timeout=20)
             meta.raise_for_status()
             mapping = {}
-            for field in meta.json().get('fields', []):
-                if not isinstance(field, dict):
+            for f in meta.json().get('fields', []):
+                if not isinstance(f, dict):
                     continue
-                name = str(field.get('name') or field.get('field_name') or '').strip().casefold()
-                field_id = field.get('field_id') or field.get('id')
-                if name in ('host name', 'ip address', 'last updated', 'netbox id') and field_id is not None:
-                    numeric_id = float(field_id)
-                    if not numeric_id.is_integer():
-                        self.log_failure('Non-integer Halo field ID for {}'.format(name))
+                name = str(f.get('name') or f.get('field_name') or '').strip().casefold()
+                fid = f.get('field_id') or f.get('id')
+                if name in ('host name', 'ip address', 'last updated', 'netbox id') and fid is not None:
+                    number = float(fid)
+                    if not number.is_integer():
+                        self.log_failure('Invalid Halo field ID for {}.'.format(name))
                         return
-                    mapping[name] = int(numeric_id)
-            self.log_info('Discovered field IDs: {}'.format(mapping))
+                    mapping[name] = int(number)
             if len(mapping) != 4:
-                self.log_failure('Cannot map all four Halo fields; no assets created.')
+                self.log_failure('Incomplete field mapping: {}. No assets created.'.format(mapping))
                 return
-            sites_response = requests.get(BASE + '/api/Site', headers=headers,
-                                          params={'page_size': 1000}, timeout=20)
-            sites_response.raise_for_status()
-            sites = rows(sites_response.json(), ('sites', 'results'))
-            if sites is None:
-                self.log_warning('Halo site response unrecognized; omitting sites.')
-                sites = []
-            for device in devices:
+            created = existing_count = failed = 0
+            for device, site in eligible:
                 key = 'netbox-device-{}'.format(device.pk)
-                existing = requests.get(BASE + '/api/Asset', headers=headers,
+                lookup = requests.get(BASE + '/api/Asset', headers=headers,
                     params={'search': key, 'assettype_id': TYPE_ID}, timeout=20)
-                existing.raise_for_status()
-                candidates = rows(existing.json(), ('assets', 'results'))
-                if candidates is None:
-                    self.log_failure('Cannot interpret asset lookup; stopping to prevent duplicates.')
-                    return
-                if any(isinstance(a, dict) and a.get('inventory_number') == key for a in candidates):
-                    self.log_info('Existing asset {} skipped.'.format(key))
+                lookup.raise_for_status()
+                records = unpack(lookup.json(), ('assets', 'results'))
+                if records is None:
+                    self.log_failure('Cannot interpret Halo asset search; stopping to prevent duplicates.')
+                    failed += 1
+                    break
+                if any(isinstance(a, dict) and a.get('inventory_number') == key for a in records):
+                    existing_count += 1
+                    self.log_info('EXISTS: {}. Skipped.'.format(key))
                     continue
-                site_name = device.site.name if device.site else None
-                matches = [s for s in sites if isinstance(s, dict) and site_name and
-                           str(s.get('name', '')).strip().casefold() == site_name.strip().casefold()]
-                if not site_name:
-                    self.log_info('{}: no NetBox site; omitting Halo site.'.format(device.name))
-                elif not matches:
-                    self.log_warning('{}: no Halo site matching {}; omitting site.'.format(device.name, site_name))
-                elif len(matches) > 1:
-                    self.log_warning('{}: multiple Halo site matches for {}; omitting site.'.format(device.name, site_name))
                 values = {'host name': device.name or '',
                           'ip address': str(device.primary_ip.address) if device.primary_ip else '',
                           'last updated': device.last_updated.isoformat() if device.last_updated else '',
                           'netbox id': str(device.pk)}
-                asset = {'assettype_id': TYPE_ID, 'inventory_number': key,
-                         'fields': [{'id': mapping[name], 'value': value}
-                                    for name, value in values.items()]}
-                if len(matches) == 1 and matches[0].get('id') is not None:
-                    asset['site_id'] = matches[0]['id']
-                response = requests.post(BASE + '/api/Asset', headers=headers,
-                                         json=[asset], timeout=20)
+                asset = {'assettype_id': TYPE_ID, 'site_id': int(site['id']),
+                         'inventory_number': key,
+                         'fields': [{'id': mapping[name], 'value': value} for name, value in values.items()]}
+                response = requests.post(BASE + '/api/Asset', headers=headers, json=[asset], timeout=20)
                 if not response.ok:
-                    self.log_failure('Create {} failed HTTP {}: {}'.format(
-                        key, response.status_code, response.text[:700]))
-                    return
-                self.log_success('Halo accepted create {} HTTP {}'.format(key, response.status_code))
-        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-            self.log_failure('Stopped: {}'.format(type(exc).__name__))
+                    failed += 1
+                    self.log_failure('CREATE FAILED: {} HTTP {}: {}'.format(key, response.status_code, response.text[:700]))
+                    break
+                created += 1
+                self.log_success('CREATED: {} Halo site={} (ID={}); HTTP {}'.format(
+                    key, site.get('name'), site.get('id'), response.status_code))
+            self.log_info('Import summary: created={}, already existed={}, site skipped={}, failed={}'.format(
+                created, existing_count, skipped, failed))
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            self.log_failure('Stopped: {}. Check API response and configuration.'.format(type(exc).__name__))
 
 
 script_order = (ImportMerakiToHaloDev,)
