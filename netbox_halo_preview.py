@@ -1,9 +1,9 @@
 """NetBox 4.5: read-only Cisco Meraki preview and Halo DEV API discovery.
-Set HALO_DEV_CLIENT_SECRET in the NetBox worker environment; never embed secrets here.
+Enter the Halo client secret using the GUI password field; never embed secrets here.
 """
-import os
 import requests
-from extras.scripts import Script
+from django import forms
+from extras.scripts import Script, StringVar
 from dcim.models import Device
 
 HALO_BASE = 'https://lindabitsmdev.haloitsm.com'
@@ -15,6 +15,13 @@ class TestHaloDevConnection(Script):
         name = 'Halo DEV - Test API and Preview Cisco Meraki'
         description = 'Read-only: preview first 10 Cisco Meraki devices and discover Halo asset type.'
         commit_default = False
+
+    halo_client_secret = StringVar(
+        label='Halo DEV Client Secret',
+        description='Enter the Halo DEV API application secret for this test run.',
+        widget=forms.PasswordInput(render_value=False),
+        required=True,
+    )
 
     def run(self, data, commit):
         devices = Device.objects.filter(
@@ -31,10 +38,7 @@ class TestHaloDevConnection(Script):
             count += 1
         self.log_info('Cisco Meraki devices previewed: {}'.format(count))
 
-        secret = os.environ.get('HALO_DEV_CLIENT_SECRET')
-        if not secret:
-            self.log_warning('HALO_DEV_CLIENT_SECRET not set in NetBox worker environment. Halo connection test skipped.')
-            return 'Preview complete; Halo connection not tested.'
+        secret = data['halo_client_secret']
         try:
             response = requests.post(
                 HALO_BASE + '/auth/token',
