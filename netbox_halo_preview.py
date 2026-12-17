@@ -1,18 +1,19 @@
-"""NetBox 4.5 custom script: inspect the first ten devices before Halo import.
-No credentials, outbound requests, or database writes.
-"""
+"""Read-only NetBox 4.5 custom script: first 10 Fortinet-manufactured devices."""
 from extras.scripts import Script
 from dcim.models import Device
 
 
-class PreviewHaloDevices(Script):
+class PreviewHaloFortinetDevices(Script):
     class Meta:
-        name = "Halo DEV - Preview First 10 Devices"
-        description = "Read-only preview of the first 10 NetBox devices for Halo DEV mapping."
+        name = "Halo DEV - Preview First 10 Fortinet Devices"
+        description = "Read-only preview of the first 10 devices whose manufacturer is Fortinet."
         commit_default = False
 
     def run(self, data, commit):
-        devices = Device.objects.order_by("pk")[:10]
+        devices = (
+            Device.objects.filter(device_type__manufacturer__name__iexact="Fortinet")
+            .order_by("pk")[:10]
+        )
         count = 0
         for device in devices:
             ip = device.primary_ip
@@ -26,8 +27,10 @@ class PreviewHaloDevices(Script):
                 )
             )
             count += 1
-        self.log_success("Previewed {} device(s). No changes made to NetBox or Halo.".format(count))
-        return "Preview complete: {} device(s)".format(count)
+        if not count:
+            self.log_warning("No devices found with manufacturer exactly 'Fortinet'.")
+        self.log_success("Previewed {} Fortinet device(s). No changes made to NetBox or Halo.".format(count))
+        return "Preview complete: {} Fortinet device(s)".format(count)
 
 
-script_order = (PreviewHaloDevices,)
+script_order = (PreviewHaloFortinetDevices,)
