@@ -1,7 +1,5 @@
-"""NetBox 4.5 Custom Script: create/update up to 10 Cisco Meraki devices in Halo DEV.
-
-Safety: no writes unless explicitly enabled. Requires unambiguous site, service,
-team, and asset identification. Does not modify NetBox. Halo writes are external.
+"""NetBox 4.5 Custom Script: limited Cisco Meraki -> Halo DEV create/update test.
+Read-only preview by default. External Halo writes cannot be rolled back by NetBox.
 """
 import requests
 from django import forms
@@ -11,89 +9,75 @@ from dcim.models import Device
 BASE = 'https://lindabitsmdev.haloitsm.com'
 CLIENT_ID = '1413e610-9a80-4d1f-899b-2bf4a1217752'
 TENANT = 'LindabEuropedev'
-ASSET_TYPE_ID = 168
-SERVICE_NAME = 'Infrastructure - Networking'
-TEAM_NAME = 'Infra-Network'
-TECHNICAL_OWNER_NAME = 'Simon Möller Ahlquist'
-FIELD_NAMES = ('host name', 'ip address', 'last updated', 'netbox id')
+ASSET_TYPE = 168
+OWNER_ID = 50
+OWNING_SERVICE = 31
+SUPPORTED_BY_FIELD = 307
+SUPPORTED_BY_TEAM = 4
+FIELD_IDS = {'host name': 156, 'ip address': 29, 'netbox id': 161, 'last updated': 138}
 
 
 def norm(value):
     return str(value or '').strip().casefold()
 
 
-def array(payload, keys):
+def as_int(value):
+    num = float(value)
+    if not num.is_integer():
+        raise ValueError('Expected integer ID')
+    return int(num)
+
+
+def extract(payload, names):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for key in keys:
-            if isinstance(payload.get(key), list):
-                return payload[key]
+        for name in names:
+            if isinstance(payload.get(name), list):
+                return payload[name]
     return None
 
 
-def number(value):
-    n = float(value)
-    if not n.is_integer():
-        raise ValueError('Noninteger identifier')
-    return int(n)
-
-
-class MerakiHaloUpsert(Script):
+class MerakiHaloUpsertV8(Script):
     class Meta:
-        name = 'Halo DEV - Meraki Create and Update (v7)'
-        description = 'Create missing and update existing Cisco Meraki test assets; resolve site through region hierarchy.'
+        name = 'Halo DEV - Meraki Create and Update v8'
+        description = 'Create or update 10 Meraki test devices with hostname asset tag, owner, service, and support team.'
         commit_default = False
 
-    halo_client_secret = StringVar(label='Halo DEV Client Secret',
-        widget=forms.PasswordInput(render_value=False))
+    api_secret = StringVar(label='Halo DEV API Secret', widget=forms.PasswordInput(render_value=False))
     apply_changes = BooleanVar(label='Create and update Halo DEV assets', default=False,
-        description='Enable for real Halo writes. NetBox Commit does not roll back Halo API changes.')
+        description='Unchecked is preview only. External Halo writes are not affected by NetBox Commit.')
 
     def get(self, path, headers, params=None):
-        response = requests.get(BASE + '/api/' + path, headers=headers,
-                                params=params, timeout=25)
+        response = requests.get(BASE + '/api/' + path, headers=headers, params=params, timeout=25)
         response.raise_for_status()
         return response.json()
 
-    def unique_named(self, payload, keys, name, label):
-        records = array(payload, keys)
-        if records is None:
-            self.log_failure('{} response not understood; stopping.'.format(label))
-            return None
-        matches = [x for x in records if isinstance(x, dict) and norm(x.get('name')) == norm(name)]
-        if len(matches) != 1 or matches[0].get('id') is None:
-            self.log_failure('{} {!r}: {} matches; stopping.'.format(label, name, len(matches)))
-            return None
-        return matches[0]
-
     def resolve_site(self, device, sites):
-        site = device.site
-        if not site:
+        if not device.site:
             self.log_warning('{}: no NetBox site. SKIP.'.format(device.name))
             return None
-        candidates = [('Site', site.name, site.pk)]
-        region, seen = site.region, set()
+        levels = [('Site', device.site.name, device.site.pk)]
+        region = device.site.region
+        visited = set()
         while region:
-            if region.pk in seen:
-                self.log_failure('{}: cyclic region hierarchy. SKIP.'.format(device.name))
+            if region.pk in visited:
+                self.log_failure('{}: cyclic NetBox region hierarchy. SKIP.'.format(device.name))
                 return None
-            seen.add(region.pk)
-            candidates.append(('Region', region.name, region.pk))
+            visited.add(region.pk)
+            levels.append(('Region', region.name, region.pk))
             region = region.parent
-        for kind, name, pk in candidates:
+        for kind, name, pk in levels:
             matches = [s for s in sites if isinstance(s, dict) and norm(s.get('name')) == norm(name)]
-            self.log_info('{}: {} {} (NetBox ID {}) => Halo matches {}'.format(
-                device.name, kind, name, pk,
-                [(s.get('name'), s.get('id'), s.get('client_id')) for s in matches]))
+            self.log_info('{}: {} {} (NetBox ID {}) -> Halo matches {}'.format(
+                device.name, kind, name, pk, [(s.get('name'), s.get('id')) for s in matches]))
             if len(matches) > 1:
-                self.log_warning('{}: ambiguous site match. SKIP.'.format(device.name))
+                self.log_warning('{}: ambiguous Halo site at {}. SKIP.'.format(device.name, name))
                 return None
             if len(matches) == 1:
-                self.log_success('{}: matched Halo site {} (ID {}).'.format(
-                    device.name, matches[0].get('name'), matches[0].get('id')))
+                self.log_success('{}: Halo site {} (ID={})'.format(device.name, name, matches[0].get('id')))
                 return matches[0]
-        self.log_warning('{}: no site or region match. SKIP.'.format(device.name))
+        self.log_warning('{}: no matching Halo site in region ancestry. SKIP.'.format(device.name))
         return None
 
     def run(self, data, commit):
@@ -105,139 +89,101 @@ class MerakiHaloUpsert(Script):
         try:
             auth = requests.post(BASE + '/auth/token', params={'tenant': TENANT},
                 data={'grant_type': 'client_credentials', 'client_id': CLIENT_ID,
-                      'client_secret': data['halo_client_secret'], 'scope': 'all'}, timeout=25)
+                      'client_secret': data['api_secret'], 'scope': 'all'}, timeout=25)
             auth.raise_for_status()
-            headers = {'Authorization': 'Bearer ' + auth.json()['access_token'],
-                       'Accept': 'application/json'}
-            sites = array(self.get('Site', headers, {'page_size': 1000}), ('sites', 'results'))
-            if sites is None:
-                self.log_failure('Halo sites response unrecognized.')
+            headers = {'Authorization': 'Bearer ' + auth.json()['access_token'], 'Accept': 'application/json'}
+            # Confirm the relationship IDs against the manually configured reference asset.
+            reference = self.get('Asset/100', headers, {'includedetails': 'true'})
+            if (as_int(reference.get('owning_service', 0)) != OWNING_SERVICE or
+                norm(reference.get('owning_service_name')) != 'infrastructure - networking' or
+                as_int(reference.get('technical_owner_id', 0)) != OWNER_ID):
+                self.log_failure('Reference asset 100 no longer has expected service and technical owner. No writes.')
                 return
-            service = self.unique_named(self.get('Service', headers, {'search': SERVICE_NAME}),
-                                        ('services', 'results'), SERVICE_NAME, 'Owning Service')
-            team = self.unique_named(self.get('Team', headers, {'search': TEAM_NAME}),
-                                     ('teams', 'results'), TEAM_NAME, 'Supported By team')
-            agents_payload = self.get('Agent', headers, {'search': TECHNICAL_OWNER_NAME})
-            agents = array(agents_payload, ('agents', 'results'))
-            if agents is None:
-                self.log_failure('Halo Agent response not understood; no writes.')
+            support = [f for f in reference.get('customfields', [])
+                       if isinstance(f, dict) and f.get('id') == SUPPORTED_BY_FIELD]
+            if len(support) != 1 or as_int(support[0].get('value', 0)) != SUPPORTED_BY_TEAM:
+                self.log_failure('Reference asset 100 Supported By mapping changed. No writes.')
                 return
-            owner_matches = [a for a in agents if isinstance(a, dict) and
-                             norm(a.get('name')) == norm(TECHNICAL_OWNER_NAME)]
-            if len(owner_matches) != 1 or owner_matches[0].get('id') is None:
-                self.log_failure('Technical Owner {}: {} exact Halo Agent matches; no writes.'.format(
-                    TECHNICAL_OWNER_NAME, len(owner_matches)))
+            self.log_success('Reference mappings verified: Service 31, Owner 50, Supported By field 307 -> Team 4.')
+            site_payload = self.get('Site', headers, {'page_size': 1000})
+            sites = extract(site_payload, ('sites', 'results'))
+            if sites is None or (isinstance(site_payload, dict) and
+                    site_payload.get('record_count', len(sites)) > len(sites)):
+                self.log_failure('Halo site list incomplete or unrecognized. No writes.')
                 return
-            owner = owner_matches[0]
-            self.log_info('Technical Owner {} -> Halo Agent ID={}'.format(
-                TECHNICAL_OWNER_NAME, owner['id']))
-            if service is None or team is None:
+            # Get full Halo test asset inventory and match on NetBox ID field, not mutable asset tag.
+            inventory = self.get('Asset', headers, {'assettype_id': ASSET_TYPE,
+                'includeassetfields': 'true', 'page_size': 1000})
+            assets = extract(inventory, ('assets', 'results'))
+            if assets is None or (isinstance(inventory, dict) and
+                    inventory.get('record_count', len(assets)) > len(assets)):
+                self.log_failure('Halo asset inventory incomplete or unrecognized. No writes.')
                 return
-            self.log_info('Owning Service {} ID={} | Supported By {} ID={}'.format(
-                SERVICE_NAME, service['id'], TEAM_NAME, team['id']))
-            metadata = self.get('AssetType/{}'.format(ASSET_TYPE_ID), headers)
-            field_ids = {}
-            for field in metadata.get('fields', []):
-                if not isinstance(field, dict):
-                    continue
-                name = norm(field.get('name') or field.get('field_name'))
-                raw = field.get('field_id') or field.get('id')
-                if name in FIELD_NAMES and raw is not None:
-                    field_ids[name] = number(raw)
-            if len(field_ids) != 4:
-                self.log_failure('Missing Halo asset fields: {}'.format(field_ids))
-                return
-            # Identify the real writable keys from an existing Halo asset.
-            # We will not guess the service/team relationship schema.
-            existing_sample = None
-            for device in devices:
-                response = self.get('Asset', headers,
-                    {'inventory_number': 'netbox-device-{}'.format(device.pk),
-                     'assettype_id': ASSET_TYPE_ID, 'page_size': 100})
-                matches = array(response, ('assets', 'results'))
-                if matches is None:
-                    self.log_failure('Halo asset search response unrecognized. No writes.')
-                    return
-                matches = [a for a in matches if isinstance(a, dict) and
-                           (norm(a.get('inventory_number')) == norm('netbox-device-{}'.format(device.pk))
-                            or norm(a.get('inventory_number')) == norm(device.name))]
-                if matches:
-                    existing_sample = self.get('Asset/{}'.format(number(matches[0]['id'])), headers)
-                    break
-            if existing_sample is None:
-                self.log_warning('No existing sample asset found to verify service/team API keys. No writes.')
-                return
-            self.log_info('Existing asset API property names: {}'.format(sorted(existing_sample.keys())))
-            self.log_info('Existing asset service/team-related values: {}'.format({
-                k: v for k, v in existing_sample.items()
-                if ('service' in k.lower() or 'support' in k.lower() or 'team' in k.lower())
-                and isinstance(v, (str, int, float, bool, type(None)))}))
-            # Known keys are accepted only if exposed by this tenant's asset schema.
-            service_key = next((k for k in ('owningservice_id', 'owning_service_id')
-                                if k in existing_sample), None)
-            team_key = next((k for k in ('supportteam_id', 'supportedby_id', 'supported_by_id')
-                             if k in existing_sample), None)
-            owner_key = next((k for k in ('technicalowner_id', 'technical_owner_id')
-                              if k in existing_sample), None)
-            if not owner_key:
-                self.log_failure('Technical Owner API property not identified. No writes. Send asset property names.')
-                return
-            if not service_key or not team_key:
-                self.log_failure('Cannot confirm Owning Service / Supported By API property names. No writes. Send the logged keys for mapping.')
-                return
-            self.log_info('Using relationship keys {} and {}'.format(service_key, team_key))
+            self.log_info('Halo test assets returned: {}'.format(len(assets)))
             created = updated = skipped = failed = 0
             for device in devices:
                 site = self.resolve_site(device, sites)
-                if site is None:
+                if site is None or site.get('id') is None:
                     skipped += 1
                     continue
-                key = 'netbox-device-{}'.format(device.pk)
-                result = self.get('Asset', headers, {'inventory_number': key,
-                                  'assettype_id': ASSET_TYPE_ID, 'page_size': 100})
-                matches = array(result, ('assets', 'results'))
-                if matches is None:
-                    self.log_failure('Asset search format unknown; stopping.')
-                    failed += 1
-                    break
-                exact = [a for a in matches if isinstance(a, dict) and
-                         norm(a.get('inventory_number')) in (norm(key), norm(device.name))]
-                if len(exact) > 1:
-                    self.log_warning('{}: multiple Halo matches. SKIP.'.format(device.name))
+                # Look for existing NetBox ID, including assets whose Asset Tag was changed.
+                candidates = []
+                for a in assets:
+                    if not isinstance(a, dict):
+                        continue
+                    fields = a.get('fields') or []
+                    if any(isinstance(f, dict) and f.get('id') == FIELD_IDS['netbox id']
+                           and str(f.get('value', '')).strip() == str(device.pk) for f in fields):
+                        candidates.append(a)
+                if len(candidates) > 1:
+                    self.log_failure('{}: duplicate NetBox ID in Halo. SKIP.'.format(device.name))
+                    skipped += 1
+                    continue
+                existing = candidates[0] if candidates else None
+                # Avoid colliding with another asset's tag.
+                tag_collision = [a for a in assets if isinstance(a, dict)
+                    and norm(a.get('inventory_number')) == norm(device.name)
+                    and (not existing or a.get('id') != existing.get('id'))]
+                if tag_collision:
+                    self.log_failure('{}: Asset Tag already belongs to another Halo asset. SKIP.'.format(device.name))
                     skipped += 1
                     continue
                 values = {'host name': device.name or '',
                           'ip address': str(device.primary_ip.address) if device.primary_ip else '',
-                          'last updated': device.last_updated.isoformat() if device.last_updated else '',
-                          'netbox id': str(device.pk)}
-                payload = {'assettype_id': ASSET_TYPE_ID, 'site_id': number(site['id']),
-                           'inventory_number': device.name, service_key: number(service['id']),
-                           team_key: number(team['id']), owner_key: number(owner['id']),
-                           'fields': [{'id': field_ids[k], 'value': v} for k, v in values.items()]}
-                if exact:
-                    payload['id'] = number(exact[0]['id'])
+                          'netbox id': str(device.pk),
+                          'last updated': device.last_updated.isoformat() if device.last_updated else ''}
+                payload = {'assettype_id': ASSET_TYPE, 'site_id': as_int(site['id']),
+                    'inventory_number': device.name,
+                    'technical_owner_id': OWNER_ID, 'owning_service': OWNING_SERVICE,
+                    'customfields': [{'id': SUPPORTED_BY_FIELD, 'value': SUPPORTED_BY_TEAM}],
+                    'fields': [{'id': FIELD_IDS[name], 'value': value}
+                               for name, value in values.items()]}
+                if existing:
+                    payload['id'] = as_int(existing['id'])
+                operation = 'UPDATE' if existing else 'CREATE'
+                self.log_info('{} {} | Halo ID={} | Tag={} | Site={} | Service=31 | Owner=50 | Support=4'.format(
+                    operation, device.name, existing.get('id') if existing else '(new)',
+                    device.name, site.get('name')))
                 if not data['apply_changes']:
-                    self.log_info('PREVIEW {} {} | Asset Tag={} | Site={} | Service={} | Supported By={} | Technical Owner={}'.format(
-                        'UPDATE' if exact else 'CREATE', device.name, device.name,
-                        site.get('name'), SERVICE_NAME, TEAM_NAME, TECHNICAL_OWNER_NAME))
                     continue
                 response = requests.post(BASE + '/api/Asset', headers=headers,
                                          json=[payload], timeout=25)
                 if not response.ok:
                     failed += 1
-                    self.log_failure('{} failed HTTP {}: {}'.format(
-                        device.name, response.status_code, response.text[:700]))
+                    self.log_failure('{} {} failed HTTP {}: {}'.format(
+                        operation, device.name, response.status_code, response.text[:900]))
                     break
-                if exact:
+                if existing:
                     updated += 1
                 else:
                     created += 1
-                self.log_success('{} {} HTTP {}'.format(
-                    'UPDATED' if exact else 'CREATED', device.name, response.status_code))
-            self.log_info('Summary: created={} updated={} skipped={} failed={}'.format(
+                self.log_success('{} {} accepted (HTTP {}).'.format(operation, device.name, response.status_code))
+            self.log_info('Summary: created={} updated={} site/duplicate skipped={} failed={}'.format(
                 created, updated, skipped, failed))
+            if not data['apply_changes']:
+                self.log_success('Preview only: no Halo assets modified.')
         except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
-            self.log_failure('Stopped: {}. Inspect the log and API configuration.'.format(type(exc).__name__))
+            self.log_failure('Stopped: {}. Inspect API response and configuration.'.format(type(exc).__name__))
 
 
-script_order = (MerakiHaloUpsert,)
+script_order = (MerakiHaloUpsertV8,)
