@@ -40,8 +40,8 @@ def extract(payload, names):
 
 class MerakiHaloUpsertV8(Script):
     class Meta:
-        name = 'Halo DEV - Meraki Create and Update v8'
-        description = 'Create or update 10 Meraki test devices with hostname asset tag, owner, service, and support team.'
+        name = 'Halo DEV - Meraki Extended Fields v9'
+        description = 'Preview or synchronize first 10 Cisco Meraki devices with additional Halo fields.'
         commit_default = False
 
     api_secret = StringVar(label='Halo DEV API Secret', widget=forms.PasswordInput(render_value=False))
@@ -111,6 +111,23 @@ class MerakiHaloUpsertV8(Script):
                     site_payload.get('record_count', len(sites)) > len(sites)):
                 self.log_failure('Halo site list incomplete or unrecognized. No writes.')
                 return
+            # Resolve new field IDs dynamically from the configured Halo asset type.
+            type_info = self.get('AssetType/{}'.format(ASSET_TYPE), headers)
+            additional_names = ('manufacturer', 'location', 'mac address', 'model',
+                                'serial number', 'version number')
+            additional_ids = {}
+            for field in type_info.get('fields', []):
+                if not isinstance(field, dict):
+                    continue
+                field_name = norm(field.get('field_name') or field.get('name'))
+                raw_id = field.get('field_id') or field.get('id')
+                if field_name in additional_names and raw_id is not None:
+                    additional_ids[field_name] = as_int(raw_id)
+            self.log_info('Additional Halo field IDs: {}'.format(additional_ids))
+            if len(additional_ids) != len(additional_names):
+                self.log_failure('Missing additional Halo asset fields: {}. No writes.'.format(
+                    sorted(set(additional_names) - set(additional_ids))))
+                return
             # Get full Halo test asset inventory and match on NetBox ID field, not mutable asset tag.
             inventory = self.get('Asset', headers, {'assettype_id': ASSET_TYPE,
                 'includeassetfields': 'true', 'page_size': 1000})
@@ -152,12 +169,30 @@ class MerakiHaloUpsertV8(Script):
                           'ip address': str(device.primary_ip.address) if device.primary_ip else '',
                           'netbox id': str(device.pk),
                           'last updated': device.last_updated.isoformat() if device.last_updated else ''}
+                # NetBox Asset Tag is intentionally used for Halo Mac Address as requested.
+                # This is not necessarily an actual interface MAC address.
+                custom = device.custom_field_data or {}
+                firmware_keys = [k for k in custom if norm(k).replace('_', ' ') == 'firmware version']
+                firmware = custom.get(firmware_keys[0]) if len(firmware_keys) == 1 else None
+                if len(firmware_keys) != 1:
+                    self.log_warning('{}: NetBox Firmware Version custom field not uniquely found; blank.'.format(device.name))
+                extra_values = {
+                    'manufacturer': device.device_type.manufacturer.name if device.device_type.manufacturer else '',
+                    'location': device.site.name if device.site else '',
+                    'mac address': device.asset_tag or '',
+                    'model': device.device_type.model or '',
+                    'serial number': device.serial or '',
+                    'version number': str(firmware) if firmware is not None else '',
+                }
+                self.log_info('{} extra field values: {}'.format(device.name, extra_values))
                 payload = {'assettype_id': ASSET_TYPE, 'site_id': as_int(site['id']),
                     'inventory_number': device.name,
                     'technical_owner_id': OWNER_ID, 'owning_service': OWNING_SERVICE,
                     'customfields': [{'id': SUPPORTED_BY_FIELD, 'value': SUPPORTED_BY_TEAM}],
-                    'fields': [{'id': FIELD_IDS[name], 'value': value}
-                               for name, value in values.items()]}
+                    'fields': ([{'id': FIELD_IDS[name], 'value': value}
+                               for name, value in values.items()] +
+                               [{'id': additional_ids[name], 'value': value}
+                                for name, value in extra_values.items()])}
                 if existing:
                     payload['id'] = as_int(existing['id'])
                 operation = 'UPDATE' if existing else 'CREATE'
